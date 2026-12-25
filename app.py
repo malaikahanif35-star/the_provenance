@@ -1,40 +1,75 @@
-    type: 'bar',
-    data: { labels: d.labels, datasets: [{ data: d.values, backgroundColor: palette, borderRadius: 2, maxBarThickness: 25 }] },
-    options: {
-      responsive: true,
-      indexAxis: horizontal ? 'y' : 'x',
-      plugins: { legend: { display: false } },
-      scales: {
-        x: { grid: horizontal ? grid : { display: false }, ticks: { color: '#82796b' } },
-        y: { grid: horizontal ? { display: false } : grid, ticks: { color: '#82796b' } }
-      }
-    }
-  });
-}
-bar('c1', D.countries, false);
-new Chart(document.getElementById('c2'), {
-  type: 'line',
-  data: { labels: D.centuries.labels, datasets: [{
-    data: D.centuries.values, borderColor: '#566653',
-    backgroundColor: 'rgba(179,154,105,.22)', fill: true, tension: .35,
-    pointBackgroundColor: '#b39a69', pointBorderColor: '#fbf8f0', pointBorderWidth: 2, pointRadius: 4
-  }] },
-  options: {
-    responsive: true,
-    plugins: { legend: { display: false } },
-    scales: { x: { grid: { display: false } }, y: { grid } }
-  }
-});
-bar('c3', D.departments, true);
-bar('c4', D.artists, true);
-</script>
-</body>
-</html>
-"""
+import os
+import re
+import math
+import requests
+import pandas as pd
+from flask import Flask, Response, jsonify, request, send_from_directory
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+app = Flask(__name__)
+
+df = pd.read_csv(os.path.join(BASE_DIR, "data", "clean_artworks.csv"))
+PER_PAGE = 24
+COLS = ["id", "title", "artist_title", "place_of_origin", "date_start", "image_id"]
+
+
+@app.after_request
+def add_cors(resp):
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    return resp
+
+
+def top(series, n=10):
+    s = series[series.notna() & (series != "Unknown")].value_counts().head(n)
+    return {"labels": [str(x) for x in s.index], "values": [int(v) for v in s.values]}
+
+
+def century_counts():
+    d = df["date_start"].dropna()
+    d = d[(d >= 1000) & (d <= 2025)]
+    c = (d // 100 * 100).astype(int).value_counts().sort_index()
+    return {"labels": [f"{k}s" for k in c.index], "values": [int(v) for v in c.values]}
+
+
+def records(frame):
+    sub = frame[COLS]
+    return sub.astype(object).where(sub.notna(), None).to_dict("records")
 
 
 @app.route("/")
 def home():
+    return send_from_directory(BASE_DIR, "index.html")
+
+
+@app.route("/api/summary")
+def api_summary():
+    known = df["place_of_origin"][df["place_of_origin"] != "Unknown"]
+    years = df["date_start"].dropna()
+    return jsonify({
+        "stats": {
+            "total": int(len(df)),
+            "countries": int(known.nunique()),
+            "artists": int(df["artist_title"][df["artist_title"] != "Unknown"].nunique()),
+            "span": f"{int(years.min())}-{int(years.max())}" if len(years) else "N/A",
+        },
+        "charts": {
+            "countries": top(df["place_of_origin"]),
+            "centuries": century_counts(),
+            "departments": top(df["department_title"]),
+            "artists": top(df["artist_title"]),
+        },
+        "countries": list(known.value_counts().head(40).index),
+    })
+
+
+@app.route("/api/featured")
+def api_featured():
+    with_img = df[df["image_id"].notna()]
+    return jsonify(records(with_img.sample(1))[0])
+
+
+@app.route("/api/artworks")
+def api_artworks():
     q = request.args.get("q", "").strip()
     country = request.args.get("country", "").strip()
     try:
@@ -42,8 +77,7 @@ def home():
     except ValueError:
         page = 1
 
-    with_img = df[df["image_id"].notna()]
-    view = with_img
+    view = df[df["image_id"].notna()]
     if q:
         mask = (
             view["title"].str.contains(q, case=False, na=False, regex=False)
@@ -53,50 +87,30 @@ def home():
     if country:
         view = view[view["place_of_origin"] == country]
 
-    total = len(view)
+    total = int(len(view))
     pages = max(1, math.ceil(total / PER_PAGE))
     page = min(page, pages)
-    items = view.iloc[(page - 1) * PER_PAGE: page * PER_PAGE].to_dict("records")
+    chunk = view.iloc[(page - 1) * PER_PAGE: page * PER_PAGE]
+    return jsonify({"items": records(chunk), "total": total, "page": page, "pages": pages})
 
-    featured = with_img.sample(1).iloc[0].to_dict()
 
-    known_countries = df["place_of_origin"][df["place_of_origin"] != "Unknown"]
-    countries = list(known_countries.value_counts().head(40).index)
-
-    years = df["date_start"].dropna()
-    stats = {
-        "total": len(df),
-        "countries": int(known_countries.nunique()),
-        "artists": int(df["artist_title"][df["artist_title"] != "Unknown"].nunique()),
-        "span": f"{int(years.min())}-{int(years.max())}" if len(years) else "N/A",
-    }
-
-    charts = {
-        "countries": top(df["place_of_origin"]),
-        "centuries": century_counts(),
-        "departments": top(df["department_title"]),
-        "artists": top(df["artist_title"]),
-    }
-
+@app.route("/api/report")
+def api_report():
     try:
-        report = open("data/eda_report.txt", encoding="utf-8").read()
+        with open(os.path.join(BASE_DIR, "data", "eda_report.txt"), encoding="utf-8") as f:
+            report = f.read()
     except FileNotFoundError:
         report = "EDA report not found."
     try:
-        chart_files = sorted(f for f in os.listdir("data/charts") if f.endswith(".png"))
+        files = sorted(f for f in os.listdir(os.path.join(BASE_DIR, "data", "charts")) if f.endswith(".png"))
     except FileNotFoundError:
-        chart_files = []
-
-    return render_template_string(
-        TEMPLATE, stats=stats, charts=charts, items=items, total=total,
-        page=page, pages=pages, q=q, country=country, countries=countries,
-        report=report, chart_files=chart_files, featured=featured,
-    )
+        files = []
+    return jsonify({"report": report, "charts": files})
 
 
 @app.route("/charts/<name>")
 def chart(name):
-    return send_from_directory("data/charts", name)
+    return send_from_directory(os.path.join(BASE_DIR, "data", "charts"), name)
 
 
 @app.route("/img/<image_id>")
@@ -121,7 +135,3 @@ def img(image_id):
         pass
 
     return Response(status=404)
-
-
-if __name__ == "__main__":
-    app.run(debug=True)
